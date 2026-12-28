@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+SRT_CONFIG="${SRT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/srt}"
+if [ "${1:-}" != "" ] && [ -f "$SRT_CONFIG/profiles/$1.json" ]; then
+  P="$1"; shift
+  if [ "${1:-}" = "--" ]; then shift; fi
+  exec srt-run "pi,$P" -- pi "$@"
+fi
+exec srt-run pi -- pi "$@"

@@ -1,0 +1,12 @@
+{
+  "network": {
+    "allowedDomains": [
+      "api.anthropic.com",
+      "*.anthropic.com"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [],
+    "allowWrite": []
+  }
+}

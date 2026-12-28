@@ -1,0 +1,48 @@
+# fish completion for srt-run and srt-net.
+# install: copy this file to ~/.config/fish/completions/ as srtctl.fish.
+
+function __srt_sessions
+  set -l state "$SRT_STATE"
+  if test -z "$state"
+    if set -q XDG_STATE_HOME
+      set state "$XDG_STATE_HOME/srt"
+    else
+      set state "$HOME/.local/state/srt"
+    end
+  end
+  for d in "$state"/sessions/*/
+    if test -d "$d"
+      basename "$d"
+    end
+  end
+end
+
+function __srt_profiles
+  set -l config "$SRT_CONFIG"
+  if test -z "$config"
+    if set -q XDG_CONFIG_HOME
+      set config "$XDG_CONFIG_HOME/srt"
+    else
+      set config "$HOME/.config/srt"
+    end
+  end
+  for f in "$config"/profiles/*.json
+    if test -f "$f"
+      basename "$f" .json
+    end
+  end
+end
+
+# srt-run
+complete -c srt-run -f
+complete -c srt-run -n __fish_use_subcommand -l list -d "list live sessions"
+complete -c srt-run -n __fish_use_subcommand -l kill -d "stop a session" -x -a "(__srt_sessions)"
+complete -c srt-run -n __fish_use_subcommand -l prune -d "remove stale session dirs"
+complete -c srt-run -n __fish_use_subcommand -l help -d "show help"
+complete -c srt-run -n "__fish_use_subcommand; and not __fish_seen_subcommand_from --list --kill --prune --help" -a "(__srt_profiles)"
+
+# srt-net
+complete -c srt-net -f
+complete -c srt-net -n __fish_use_subcommand -a "sessions status log allow deny unallow undeny requests approve reject help"
+complete -c srt-net -l session -d "target session" -x -a "(__srt_sessions)"
+complete -c srt-net -n "__fish_seen_subcommand_from status log; and not __fish_contains_opt session" -a "(__srt_sessions)"

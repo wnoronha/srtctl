@@ -1,0 +1,26 @@
+{
+  "network": {
+    "allowedDomains": [
+      "opencode.ai",
+      "*.opencode.ai",
+
+      "openrouter.ai",
+      "api.z.ai",
+      "api.mistral.ai"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.config/opencode",
+      "~/.local/share/opencode",
+      "~/.cache/opencode",
+      "~/.local/state/opencode"
+    ],
+    "allowWrite": [
+      "~/.config/opencode",
+      "~/.local/share/opencode",
+      "~/.cache/opencode",
+      "~/.local/state/opencode"
+    ]
+  }
+}

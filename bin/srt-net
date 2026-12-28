@@ -1,0 +1,406 @@
+#!/bin/bash
+# srt-net — allow/deny domains in a RUNNING sandbox started by srt-run,
+# plus review permission requests asked from inside via srt-ask.
+# Self-contained: copy bin/srt-run + bin/srt-net + bin/srt-ask and go (needs jq only).
+set -euo pipefail
+# Byte-based matching everywhere. Under a UTF-8 LC_COLLATE glob ranges like
+# [A-Z] also match lowercase, which would wrongly reject valid input.
+export LC_ALL=C
+SRT_STATE="${SRT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/srt}"
+command -v jq >/dev/null || { echo "srt-net: jq not found" >&2; exit 127; }
+SESSION="${SRT_SESSION:-}"
+ARGS=()
+PRUNE_REQ=0
+REASON_ARG=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session) SESSION="${2:-}"; shift 2;;
+    --session=*) SESSION="${1#--session=}"; shift;;
+    --reason) REASON_ARG="${2:-}"; shift 2;;
+    --reason=*) REASON_ARG="${1#--reason=}"; shift;;
+    --prune-requests) PRUNE_REQ=1; shift;;
+    *) ARGS+=("$1"); shift;;
+  esac
+done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+CMD="${1:-status}"
+
+show_help() {
+  cat <<'EOF'
+usage: srt-net <command> [args] [--session ID]
+
+commands:
+  sessions                  list all live sandbox sessions
+  status [<id>]             show session detail (profiles, command, domains)
+  log [<id>] [-n N]         show session debug log
+  allow <domain>            allow a domain in the session
+  deny <domain>             deny a domain in the session
+  unallow <domain>          remove a domain from the allow list
+  undeny <domain>           remove a domain from the deny list
+  requests [req-id]         list pending permission requests from inside
+  approve <req-id>          approve a pending network.allow request
+  reject <req-id>           reject a pending request
+
+request options:
+  --reason TEXT             decision note (recorded in audit log + decided file)
+  --prune-requests          with `requests`: archive expired pending as expired
+
+options:
+  --session ID              target session (or SRT_SESSION env).
+                            status also accepts the id positionally.
+                            omitted = the single live session, errors if several.
+EOF
+}
+
+show_sessions() {
+  for s in "$SRT_STATE"/sessions/*; do
+    [ -d "$s" ] || continue
+    id="$(basename "$s")"
+    if [ -f "$s/meta.json" ]; then
+      jq -r --arg id "$id" '"\($id)  [\(.profiles)]  -- \(.command | join(" "))"' "$s/meta.json"
+    else
+      echo "$id"
+    fi
+  done
+}
+
+# Single owner of session state: resolves SESSION, sets
+# SESSION_DIR/CUR/META/FIFO, validates them or exits.
+require_session() {
+  # Positional session id is consumed before dispatch (status|list|log only);
+  # allow/deny take a domain in $2, never a session id.
+  if [ -z "$SESSION" ]; then
+    LIVE=($(ls "$SRT_STATE/sessions" 2>/dev/null || true))
+    if [ "${#LIVE[@]}" -eq 0 ]; then echo "srt-net: no live sessions" >&2; exit 1; fi
+    if [ "${#LIVE[@]}" -gt 1 ]; then echo "srt-net: multiple sessions, pick one: ${LIVE[*]}" >&2; exit 1; fi
+    SESSION="${LIVE[0]}"
+  fi
+  SESSION_DIR="$SRT_STATE/sessions/$SESSION"
+  CUR="$SESSION_DIR/current.json"
+  META="$SESSION_DIR/meta.json"
+  FIFO="$SESSION_DIR/ctl.fifo"
+  if [ ! -f "$CUR" ] || [ ! -f "$META" ] || [ ! -p "$FIFO" ]; then echo "srt-net: session not found (stale?): $SESSION" >&2; exit 1; fi
+}
+
+# Request inbox locations. Shared dir is written by the insider, so every
+# file in it is untrusted until validated here. Audit dir is outside-only.
+session_req_dirs() {
+  REQ_BASE="$(jq -r '.requestDir // empty' "$META" 2>/dev/null || true)"
+  if [ -z "$REQ_BASE" ]; then
+    TMPD="$(jq -r '.tmpdir // empty' "$META" 2>/dev/null || true)"
+    [ -n "$TMPD" ] && REQ_BASE="$TMPD/requests"
+  fi
+  REQ_PENDING="${REQ_BASE:+$REQ_BASE/pending}"
+  REQ_DECIDED="${REQ_BASE:+$REQ_BASE/decided}"
+  REQ_AUDIT_DIR="$SESSION_DIR/requests"
+  REQ_AUDIT="$REQ_AUDIT_DIR/audit.log"
+}
+
+valid_req_id() {
+  case "$1" in ""|*[/.]*|.*) return 1;; esac
+  [ "${#1}" -gt 64 ] && return 1
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || return 1
+  return 0
+}
+
+# Strict outside validation. Mirrors srt-ask but rejects more.
+valid_domain() {
+  local d="$1" host="$1" port=""
+  case "$d" in ""|*" "*|*$'\t'*|*$'\n'*) return 1;; esac
+  [ "${#d}" -gt 253 ] && return 1
+  case "$d" in "*") return 1;; esac
+  case "$d" in *..*) return 1;; esac
+  case "$d" in \[*\]*) host="$d";; *:*) host="${d%:*}"; port="${d##*:}";; esac
+  if [ -n "$port" ]; then
+    case "$port" in *[!0-9]*|"") return 1;; esac
+    [ "$port" -lt 1 ] || [ "$port" -gt 65535 ] 2>/dev/null && return 1
+  fi
+  [ -z "$host" ] && return 1
+  case "$host" in \[*\]) return 0;; esac
+  case "$host" in *:* ) return 1;; esac
+  local bare="$host"
+  case "$bare" in \*.*) bare="${bare#\*.}";; \**) return 1;; esac
+  case "$bare" in *[A-Z]*) return 1;; esac
+  [[ "$bare" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]] || return 1
+  if [[ "$bare" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    local IFS=.
+    local o
+    for o in $bare; do
+      [ "$o" -gt 255 ] 2>/dev/null && return 1
+    done
+  fi
+  return 0
+}
+
+sanitize_reason() {
+  printf '%s' "${1:-}" | tr '\n\t\r' '   ' | cut -c1-500
+}
+
+req_age() {
+  # Seconds since mtime. 999999999 when unreadable (treated as expired).
+  local f="$1" now m
+  now="$(date +%s)"
+  if m="$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null)"; then
+    echo $((now - m))
+  else
+    echo 999999999
+  fi
+}
+
+# Prints: VALID <type> <value> <age> | INVALID <why> | EXPIRED <age>.
+# Never fails; validation only, no writes.
+classify_request() {
+  local f="$1" sz v type value ts
+  sz="$(wc -c <"$f" 2>/dev/null | tr -d ' ' || echo 999999)"
+  [ "${sz:-0}" -gt 4096 ] && { echo "INVALID too-large"; return 0; }
+  v="$(jq -r '.v // empty' "$f" 2>/dev/null || true)"
+  type="$(jq -r '.type // empty' "$f" 2>/dev/null || true)"
+  value="$(jq -r '.value // empty' "$f" 2>/dev/null || true)"
+  ts="$(jq -r '.ts // empty' "$f" 2>/dev/null || true)"
+  [ "$v" != "1" ] && { echo "INVALID bad-v"; return 0; }
+  [ "$type" != "network.allow" ] && { echo "INVALID bad-type"; return 0; }
+  [ -z "$value" ] || [ -z "$ts" ] && { echo "INVALID missing-field"; return 0; }
+  valid_domain "$value" || { echo "INVALID bad-domain"; return 0; }
+  local age
+  age="$(req_age "$f")"
+  [ "$age" -gt 86400 ] && { echo "EXPIRED $age"; return 0; }
+  echo "VALID $type $value $age"
+}
+
+audit_append() {
+  local id="$1" type="$2" value="$3" decision="$4" reason="$5"
+  mkdir -p "$REQ_AUDIT_DIR"
+  [ -f "$REQ_AUDIT" ] || : > "$REQ_AUDIT"
+  local ts actor
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  actor="${USER:-unknown}"
+  jq -n -c --arg ts "$ts" --arg id "$id" --arg ty "$type" --arg v "$value" \
+    --arg d "$decision" --arg r "$reason" --arg a "$actor" \
+    '{ts: $ts, id: $id, type: $ty, value: $v, decision: $d, reason: $r, actor: $a}' >> "$REQ_AUDIT"
+}
+
+push_update() {
+  local NEW
+  NEW=$(jq "$@" "$CUR")
+  printf '%s' "$NEW" > "$CUR.tmp" && mv "$CUR.tmp" "$CUR"
+  jq -c '.' "$CUR" > "$FIFO"
+}
+
+show_status() {
+  jq -r --arg session "$SESSION" '"session:  \($session)\nprofiles: \(.profiles)\ncommand:  \(.command | join(" "))\nstarted:  \(.started) (pid \(.pid))"' "$META"
+  jq '{allowedDomains: .network.allowedDomains, deniedDomains: .network.deniedDomains}' "$CUR"
+  session_req_dirs
+  if [ -n "${REQ_PENDING:-}" ] && [ -d "$REQ_PENDING" ]; then
+    local n=0
+    n="$(ls "$REQ_PENDING" 2>/dev/null | wc -l | tr -d ' ')"
+    echo "pending requests: ${n:-0}"
+  fi
+}
+
+list_requests() {
+  session_req_dirs
+  if [ -z "${REQ_PENDING:-}" ] || [ ! -d "$REQ_PENDING" ]; then
+    echo "no request inbox (session predates srt-ask or tmpdir gone)"
+    return 0
+  fi
+  local f id cls rest age_h
+  local count=0
+  for f in "$REQ_PENDING"/*.json; do
+    [ -f "$f" ] || continue
+    id="$(basename "$f" .json)"
+    valid_req_id "$id" || { echo "INVALID  $id  bad-id"; continue; }
+    cls="$(classify_request "$f")"
+    case "$cls" in
+      VALID*)
+        rest="${cls#VALID }"
+        count=$((count + 1))
+        value="$(jq -r '.value' "$f")"
+        rsn="$(jq -r '.reason // empty' "$f")"
+        age="$(req_age "$f")"
+        age_h="$((age / 3600))h$(((age % 3600) / 60))m"
+        echo "PENDING  $id  $value  age=${age_h}${rsn:+  reason=$rsn}"
+        ;;
+      EXPIRED*)
+        if [ "$PRUNE_REQ" -eq 1 ]; then
+          value="$(jq -r '.value // "?"' "$f" 2>/dev/null || echo "?")"
+          type="$(jq -r '.type // "?"' "$f" 2>/dev/null || echo "?")"
+          audit_append "$id" "$type" "$value" "expired" "older than 24h"
+          rm -f "$f"
+          echo "PRUNED  $id (expired)"
+        else
+          echo "EXPIRED  $id  (older than 24h; approve rejects, reject records)"
+        fi
+        ;;
+      INVALID*)
+        echo "INVALID  $id  ${cls#INVALID } (approve/reject refuse; rm to clear)"
+        ;;
+    esac
+  done
+  [ "$count" -eq 0 ] && [ "$PRUNE_REQ" -eq 0 ] && echo "(no pending requests)"
+  if [ -d "${REQ_DECIDED:-/nonexistent}" ]; then
+    local dn
+    dn="$(ls "$REQ_DECIDED" 2>/dev/null | wc -l | tr -d ' ')"
+    echo "decided: ${dn:-0}"
+  fi
+}
+
+show_request() {
+  local id="$1" f
+  session_req_dirs
+  valid_req_id "$id" || { echo "srt-net: bad request id" >&2; exit 2; }
+  if [ -f "$REQ_DECIDED/$id.json" ]; then jq '.' "$REQ_DECIDED/$id.json"; return 0; fi
+  f="$REQ_PENDING/$id.json"
+  [ -f "$f" ] || { echo "srt-net: request not found: $id" >&2; exit 1; }
+  jq '.' "$f"
+  echo "classification: $(classify_request "$f")"
+}
+
+decide_request() {
+  local mode="$1" id="$2" reason="$3" f cls value type
+  session_req_dirs
+  valid_req_id "$id" || { echo "srt-net: bad request id" >&2; exit 2; }
+  if [ -f "$REQ_DECIDED/$id.json" ]; then
+    dec="$(jq -r '.decision // "?"' "$REQ_DECIDED/$id.json")"
+    echo "already decided: $id ($dec)"
+    return 0
+  fi
+  f="$REQ_PENDING/$id.json"
+  [ -f "$f" ] || { echo "srt-net: request not found: $id" >&2; exit 1; }
+  cls="$(classify_request "$f")"
+  case "$cls" in
+    INVALID*) echo "srt-net: refusing ${cls#INVALID }: $id (rm the file to clear)" >&2; exit 1;;
+    EXPIRED*)
+      if [ "$mode" = "approve" ]; then
+        echo "srt-net: refusing expired request $id (ask insider to re-request)" >&2; exit 1
+      fi
+      value="$(jq -r '.value // "?"' "$f")"; type="$(jq -r '.type // "?"' "$f")"
+      mkdir -p "$REQ_DECIDED" "$REQ_AUDIT_DIR"
+      TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      jq -n --arg id "$id" --arg ts "$TS" --arg d "rejected" --arg r "$reason" --arg v "$value" --arg t "$type" \
+        '{v: 1, id: $id, ts: $ts, decision: $d, reason: $r, value: $v, type: $t}' > "$REQ_DECIDED/$id.json"
+      audit_append "$id" "$type" "$value" "rejected-expired" "$reason"
+      rm -f "$f"
+      echo "rejected (was expired): $id"
+      return 0
+      ;;
+  esac
+  value="$(jq -r '.value' "$f")"
+  type="$(jq -r '.type' "$f")"
+  if [ "$mode" = "approve" ]; then
+    if jq -e --arg d "$value" '.network.allowedDomains | index($d)' "$CUR" >/dev/null; then
+      echo "already allowed in config: $value (recording approval)"
+    else
+      push_update --arg d "$value" '.network.allowedDomains = ((.network.allowedDomains // []) + [$d] | unique) | .network.deniedDomains = ((.network.deniedDomains // []) - [$d])'
+      echo "allowed: $value"
+    fi
+    TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    mkdir -p "$REQ_DECIDED"
+    jq -n --arg id "$id" --arg ts "$TS" --arg r "$reason" --arg v "$value" --arg t "$type" \
+      '{v: 1, id: $id, ts: $ts, decision: "approved", reason: $r, value: $v, type: $t}' > "$REQ_DECIDED/$id.json"
+    audit_append "$id" "$type" "$value" "approved" "$reason"
+    rm -f "$f"
+    echo "approved: $id"
+  else
+    TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    mkdir -p "$REQ_DECIDED"
+    jq -n --arg id "$id" --arg ts "$TS" --arg r "$reason" --arg v "$value" --arg t "$type" \
+      '{v: 1, id: $id, ts: $ts, decision: "rejected", reason: $r, value: $v, type: $t}' > "$REQ_DECIDED/$id.json"
+    audit_append "$id" "$type" "$value" "rejected" "$reason"
+    rm -f "$f"
+    echo "rejected: $id"
+  fi
+}
+
+# Commands that need no session state exit before require_session.
+case "$CMD" in
+  -h|--help|help) show_help; exit 0 ;;
+  sessions) show_sessions; exit 0 ;;
+esac
+# kill/prune live in srt-run now (lifecycle); srt-net never owns processes.
+
+# `status [<id>]`, `log [<id>]`, `requests [<req-id>]` accept the session id
+# positionally (or via --session). allow/deny/unallow/undeny take a domain in $2.
+# approve/reject take a request id in $2.
+case "$CMD" in
+  status|list|log)
+    if [ -z "$SESSION" ] && [ -n "${2:-}" ]; then
+      case "$2" in
+        -*) ;;
+        *) SESSION="$2" ;;
+      esac
+    fi ;;
+  requests)
+    if [ -z "$SESSION" ] && [ -n "${2:-}" ]; then
+      case "$2" in
+        req-*|--*) ;;
+        -*) ;;
+        *)
+          if [ -d "$SRT_STATE/sessions/$2" ]; then SESSION="$2"; fi
+          ;;
+      esac
+    fi ;;
+esac
+
+DOMAIN="${2:-}"
+REQID="${2:-}"
+REASON="$(sanitize_reason "$REASON_ARG")"
+case "$CMD" in
+  list|status)
+    require_session "$@"
+    show_status ;;
+  log)
+    require_session "$@"
+    LOG="$SESSION_DIR/srt.log"
+    if [ ! -f "$LOG" ]; then echo "srt-net: no log for $SESSION" >&2; exit 1; fi
+    if [ "${3:-}" = "-n" ] && [ -n "${4:-}" ]; then
+      tail -n "$4" "$LOG"
+    elif [ "${2:-}" = "-n" ] && [ -n "${3:-}" ]; then
+      tail -n "$3" "$LOG"
+    else
+      cat "$LOG"
+    fi ;;
+  allow)
+    require_session "$@"
+    [ -z "$DOMAIN" ] && { echo "usage: srt-net allow <domain>" >&2; exit 2; }
+    push_update --arg d "$DOMAIN" '.network.allowedDomains = ((.network.allowedDomains // []) + [$d] | unique) | .network.deniedDomains = ((.network.deniedDomains // []) - [$d])'
+    echo "allowed: $DOMAIN" ;;
+  deny)
+    require_session "$@"
+    [ -z "$DOMAIN" ] && { echo "usage: srt-net deny <domain>" >&2; exit 2; }
+    push_update --arg d "$DOMAIN" '.network.deniedDomains = ((.network.deniedDomains // []) + [$d] | unique) | .network.allowedDomains = ((.network.allowedDomains // []) - [$d])'
+    echo "denied: $DOMAIN" ;;
+  unallow)
+    require_session "$@"
+    [ -z "$DOMAIN" ] && { echo "usage: srt-net unallow <domain>" >&2; exit 2; }
+    push_update --arg d "$DOMAIN" '.network.allowedDomains = ((.network.allowedDomains // []) - [$d])'
+    echo "removed from allow: $DOMAIN" ;;
+  undeny)
+    require_session "$@"
+    [ -z "$DOMAIN" ] && { echo "usage: srt-net undeny <domain>" >&2; exit 2; }
+    push_update --arg d "$DOMAIN" '.network.deniedDomains = ((.network.deniedDomains // []) - [$d])'
+    echo "removed from deny: $DOMAIN" ;;
+  requests)
+    require_session "$@"
+    # `requests <req-id>` shows one; `--session <id>` still wins for session pick.
+    if [ -n "${REQID:-}" ]; then
+      case "$REQID" in
+        -*|req-*) ;;
+        *)
+          if [ ! -d "$SRT_STATE/sessions/$REQID" ]; then
+            show_request "$REQID"; exit 0
+          fi
+          ;;
+      esac
+      case "$REQID" in req-*) show_request "$REQID"; exit 0;; esac
+    fi
+    list_requests ;;
+  approve)
+    require_session "$@"
+    [ -z "$REQID" ] && { echo "usage: srt-net approve <req-id> [--reason TEXT]" >&2; exit 2; }
+    decide_request approve "$REQID" "$REASON" ;;
+  reject)
+    require_session "$@"
+    [ -z "$REQID" ] && { echo "usage: srt-net reject <req-id> [--reason TEXT]" >&2; exit 2; }
+    decide_request reject "$REQID" "$REASON" ;;
+  *) echo "usage: srt-net sessions | status [<id>] | log [<id>] | [--session ID] allow|deny|unallow|undeny <domain>" >&2; echo "       srt-net [--session ID] requests [req-id] | approve|reject <req-id> [--reason TEXT]" >&2; echo "run 'srt-net --help' for full command list" >&2; exit 2 ;;
+esac

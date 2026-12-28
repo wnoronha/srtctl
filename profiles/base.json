@@ -1,0 +1,47 @@
+{
+  "network": {
+    "allowedDomains": [
+      "github.com",
+      "*.github.com",
+      "*.githubusercontent.com",
+
+      "cache.nixos.org",
+
+      "models.dev"
+    ],
+    "deniedDomains": [],
+    "allowUnixSockets": [],
+    "allowAllUnixSockets": true,
+    "allowLocalBinding": true
+  },
+  "filesystem": {
+    "denyRead": ["~"],
+    "allowRead": [
+      "~/.agents",
+      "/tmp",
+      "/private/tmp",
+      ".",
+
+      "~/.bun",
+      "~/.local/bin",
+      "~/.gitconfig",
+      "~/.config/git",
+      "~/.config/gh",
+
+      "~/.config/srt"
+    ],
+    "allowWrite": [
+      "~/.agents",
+      "/tmp",
+      "/private/tmp",
+      "."
+    ],
+    "denyWrite": []
+  },
+  "ignoreViolations": {},
+  "enableWeakerNestedSandbox": false,
+  "enableWeakerNetworkIsolation": false,
+  "allowNestedUserNamespaces": false,
+  "allowAppleEvents": true,
+  "allowPty": true
+}

@@ -1,0 +1,26 @@
+{
+  "network": {
+    "allowedDomains": [
+      "proxy.golang.org",
+      "sum.golang.org",
+      "index.golang.org",
+      "*.golang.org",
+      "go.dev",
+      "*.go.dev",
+      "storage.googleapis.com",
+      "goproxy.io"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/go",
+      "~/.cache/go-build",
+      "~/.config/go"
+    ],
+    "allowWrite": [
+      "~/go",
+      "~/.cache/go-build",
+      "~/.config/go"
+    ]
+  }
+}

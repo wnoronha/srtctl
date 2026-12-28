@@ -1,0 +1,66 @@
+#compdef srt-run srt-net
+# zsh completion for srt-run and srt-net.
+# install: copy this file to a dir in your $fpath named _srtctl,
+#   or source it from ~/.zshrc.
+
+_srt_sessions() {
+  local state="${SRT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/srt}"
+  local -a ids
+  local d
+  for d in "$state"/sessions/*(N/); do
+    ids+=("$(basename "$d")")
+  done
+  _describe -t sessions "live session" ids
+}
+
+_srt_profiles() {
+  local config="${SRT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/srt}"
+  local -a names
+  local f
+  for f in "$config"/profiles/*.json(N); do
+    names+=("$(basename "$f" .json)")
+  done
+  _describe -t profiles "profile" names
+}
+
+_srt_run() {
+  local context state line
+  typeset -A opt_args
+  _arguments -C \
+    '1:profiles:_srt_profiles' \
+    '*::command:_normal' \
+    '--list[list live sessions]' \
+    '--kill[stop a session]:session:_srt_sessions' \
+    '--prune[remove stale session dirs]' \
+    '--help[show help]' \
+    && return 0
+  return 1
+}
+
+_srt_net() {
+  local context state line
+  typeset -A opt_args
+  _arguments -C \
+    '--session[target session]:session:_srt_sessions' \
+    '1:command:(sessions status log allow deny unallow undeny requests approve reject help)' \
+    '*:: :->args' && return
+  case "$state" in
+    args)
+      # status/log take a session id next; allow/deny take a free-text domain.
+      case "${line[1]}" in
+        status|log) _srt_sessions ;;
+      esac ;;
+  esac
+}
+
+if [[ -n "${service:-}" ]]; then
+  # autoloaded via #compdef: complete the invoking command.
+  case "$service" in
+    srt-run) _srt_run ;;
+    srt-net) _srt_net ;;
+  esac
+else
+  # sourced manually: register both commands.
+  compdef _srt_run srt-run
+  compdef _srt_net srt-net
+fi

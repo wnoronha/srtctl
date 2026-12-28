@@ -1,0 +1,21 @@
+{
+  "network": {
+    "allowedDomains": [
+      "crates.io",
+      "*.crates.io",
+      "static.crates.io",
+      "rust-lang.org",
+      "*.rust-lang.org"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.cargo",
+      "~/.rustup"
+    ],
+    "allowWrite": [
+      "~/.cargo",
+      "~/.rustup"
+    ]
+  }
+}

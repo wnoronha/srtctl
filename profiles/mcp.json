@@ -1,0 +1,14 @@
+{
+  "network": {
+    "allowedDomains": [
+      "api.github.com",
+      "api.githubcopilot.com",
+      "context7.com",
+      "*.context7.com"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [],
+    "allowWrite": []
+  }
+}

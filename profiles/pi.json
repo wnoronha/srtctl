@@ -1,0 +1,26 @@
+{
+  "network": {
+    "allowedDomains": [
+      "opencode.ai",
+      "*.opencode.ai",
+
+      "openrouter.ai",
+      "api.z.ai",
+      "api.mistral.ai"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.pi/agent",
+      "~/.cache/pi",
+      "~/.local/share/pi",
+      "~/.local/state/pi"
+    ],
+    "allowWrite": [
+      "~/.pi/agent",
+      "~/.cache/pi",
+      "~/.local/share/pi",
+      "~/.local/state/pi"
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "network": {
+    "allowedDomains": [
+      "npmjs.org",
+      "*.npmjs.org",
+      "registry.npmjs.org",
+      "registry.yarnpkg.com",
+      "nodejs.org",
+      "*.nodejs.org"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.npm",
+      "~/.cache/node-gyp",
+      "~/.cache/yarn",
+      "~/.cache/pnpm",
+      "~/.local/share/pnpm",
+      "~/.yarn"
+    ],
+    "allowWrite": [
+      "~/.npm",
+      "~/.cache/node-gyp",
+      "~/.cache/yarn",
+      "~/.cache/pnpm",
+      "~/.local/share/pnpm",
+      "~/.yarn"
+    ]
+  }
+}

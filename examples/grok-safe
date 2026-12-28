@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+SRT_CONFIG="${SRT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/srt}"
+export SRT_DEBUG="${SRT_DEBUG:-0}"
+if ! command -v grok >/dev/null 2>&1 && [ -d "$HOME/.grok/bin" ]; then
+  export PATH="$HOME/.grok/bin:$PATH"
+fi
+if [ "${1:-}" != "" ] && [ -f "$SRT_CONFIG/profiles/$1.json" ]; then
+  P="$1"; shift
+  if [ "${1:-}" = "--" ]; then shift; fi
+  exec srt-run "grok,$P" -- grok "$@"
+fi
+exec srt-run grok -- grok "$@"

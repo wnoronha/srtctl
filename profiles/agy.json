@@ -1,0 +1,23 @@
+{
+  "network": {
+    "allowedDomains": [
+      "accounts.google.com",
+      "antigravity.google.com",
+      "*.googleapis.com",
+      "*.googlers.com",
+      "*.run.app",
+      "github.com",
+      "*.github.com",
+      "*.githubusercontent.com"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.gemini"
+    ],
+    "allowWrite": [
+      "~/.gemini"
+    ]
+  },
+  "enableWeakerNetworkIsolation": true
+}

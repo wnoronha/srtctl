@@ -1,0 +1,20 @@
+{
+  "network": {
+    "allowedDomains": [
+      "api.x.ai",
+      "*.x.ai",
+      "grok.com",
+      "*.grok.com",
+      "api2.cursor.sh",
+      "*.cursor.sh"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.grok"
+    ],
+    "allowWrite": [
+      "~/.grok"
+    ]
+  }
+}

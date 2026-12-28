@@ -1,0 +1,172 @@
+#!/bin/bash
+# srt-ask — ask for sandbox permissions from INSIDE an srt-run sandbox.
+# The inside agent cannot change policy itself. It writes one small JSON
+# file per request into $SRT_REQUEST_DIR/pending. An approver outside the
+# sandbox reviews with `srt-net requests` and applies with
+# `srt-net approve|reject`. Decisions appear in
+# $SRT_REQUEST_DIR/decided so the insider can poll.
+#
+# usage:
+#   srt-ask allow <domain> [--reason TEXT] [--request-dir DIR]
+#   srt-ask list [--request-dir DIR]
+#   srt-ask status <req-id> [--request-dir DIR]
+#   srt-ask prompt
+#   srt-ask --help
+#
+# env: SRT_REQUEST_DIR (exported by srt-run), SRT_SESSION_ID (informational).
+# exit codes for `status`: 0 approved, 1 denied/rejected, 2 pending, 3 not found/error.
+set -euo pipefail
+# Byte-based matching everywhere. Under a UTF-8 LC_COLLATE the glob range
+# [A-Z] also matches lowercase, which would reject every valid domain.
+export LC_ALL=C
+command -v jq >/dev/null || { echo "srt-ask: jq not found" >&2; exit 127; }
+
+REQ_DIR="${SRT_REQUEST_DIR:-}"
+CMD=""
+REASON_ARG=""
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --request-dir) REQ_DIR="${2:-}"; shift 2;;
+    --request-dir=*) REQ_DIR="${1#--request-dir=}"; shift;;
+    --reason) REASON_ARG="${2:-}"; shift 2;;
+    --reason=*) REASON_ARG="${1#--reason=}"; shift;;
+    -h|--help|help) CMD="help"; shift; break;;
+    *) ARGS+=("$1"); shift;;
+  esac
+done
+CMD="${CMD:-${ARGS[0]:-}}"
+DOMAIN="${ARGS[1]:-}"
+
+show_help() {
+  cat <<'EOF'
+usage: srt-ask allow <domain> [--reason TEXT]
+       srt-ask list
+       srt-ask status <req-id>
+       srt-ask prompt
+       srt-ask --help
+
+Ask the approver outside the sandbox for a network allow. Writes one JSON
+file into $SRT_REQUEST_DIR/pending. Poll with `srt-ask status <req-id>`.
+`prompt` prints the AGENT.md line that teaches an insider this flow.
+EOF
+}
+
+show_prompt() {
+  cat <<'EOF'
+If `SRT_REQUEST_DIR` is set, you are inside an `srt` sandbox with restricted network and filesystem access. Never edit policy files directly. To request a domain, run `srt-ask allow <domain> --reason "<why>"`, then poll `srt-ask status <req-id>` until it reports approved. A rejected request stays rejected, so find another way instead of re-asking.
+EOF
+}
+
+# Best-effort local validation. The approver re-validates strictly;
+# anything here that passes can still be rejected outside.
+valid_domain() {
+  local d="$1" host="$1" port=""
+  case "$d" in ""|*" "*|*$'\t'*|*$'\n'*) return 1;; esac
+  [ "${#d}" -gt 253 ] && return 1
+  case "$d" in "*") return 1;; esac
+  case "$d" in *..*) return 1;; esac
+  # Optional :port — but a bare IPv6 literal is out of scope for requests.
+  case "$d" in \[*\]*) host="$d";; *:*) host="${d%:*}"; port="${d##*:}";; esac
+  if [ -n "$port" ]; then
+    case "$port" in *[!0-9]*|"") return 1;; esac
+    [ "$port" -lt 1 ] || [ "$port" -gt 65535 ] 2>/dev/null && return 1
+  fi
+  [ -z "$host" ] && return 1
+  case "$host" in \[*\]) return 0;; esac
+  case "$host" in *:* ) return 1;; esac
+  local bare="$host"
+  case "$bare" in \*.*) bare="${bare#\*.}";; \**) return 1;; esac
+  case "$bare" in *[A-Z]*) return 1;; esac
+  [[ "$bare" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]] || return 1
+  # IPv4 octets must be 0-255 when the whole host is numeric dotted.
+  if [[ "$bare" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    local IFS=.
+    local o
+    for o in $bare; do
+      [ "$o" -gt 255 ] 2>/dev/null && return 1
+    done
+  fi
+  return 0
+}
+
+sanitize_reason() {
+  printf '%s' "${1:-}" | tr '\n\t\r' '   ' | cut -c1-500
+}
+
+new_id() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    printf 'req-%s' "$(uuidgen | tr '[:upper:]' '[:lower:]' | cut -c1-8)"
+  else
+    printf 'req-%s-%s-%04d' "$(date +%s)" "$$" "$((RANDOM % 10000))"
+  fi
+}
+
+require_req_dir() {
+  if [ -z "$REQ_DIR" ]; then
+    echo "srt-ask: SRT_REQUEST_DIR is not set (run inside srt-run?)" >&2
+    exit 3
+  fi
+  mkdir -p "$REQ_DIR/pending" "$REQ_DIR/decided" 2>/dev/null || {
+    echo "srt-ask: cannot write to $REQ_DIR (sandbox policy?)" >&2; exit 3
+  }
+}
+
+case "${CMD:-}" in
+  -h|--help|help|"") show_help; exit 0 ;;
+  prompt) show_prompt; exit 0 ;;
+  list)
+    require_req_dir
+    for f in "$REQ_DIR"/pending/*.json "$REQ_DIR"/decided/*.json; do
+      [ -f "$f" ] || continue
+      id="$(basename "$f" .json)"
+      if [[ "$f" == */pending/* ]]; then st="pending"; else
+        st="$(jq -r '.decision // "decided"' "$f" 2>/dev/null || echo "decided")"
+      fi
+      val="$(jq -r '.value // .domain // "?"' "$f" 2>/dev/null || echo "?")"
+      echo "$st  $id  $val"
+    done
+    ;;
+  status)
+    ID="${ARGS[1]:-}"
+    [ -z "$ID" ] && { echo "usage: srt-ask status <req-id>" >&2; exit 2; }
+    case "$ID" in *[/.]*|""|.*) echo "srt-ask: bad id" >&2; exit 3;; esac
+    require_req_dir
+    if [ -f "$REQ_DIR/decided/$ID.json" ]; then
+      dec="$(jq -r '.decision // "?"' "$REQ_DIR/decided/$ID.json" 2>/dev/null || echo "?")"
+      val="$(jq -r '.value // "?"' "$REQ_DIR/decided/$ID.json" 2>/dev/null || echo "?")"
+      rsn="$(jq -r '.reason // empty' "$REQ_DIR/decided/$ID.json" 2>/dev/null || true)"
+      echo "$dec: $val${rsn:+ ($rsn)}"
+      [ "$dec" = "approved" ] && exit 0 || exit 1
+    fi
+    if [ -f "$REQ_DIR/pending/$ID.json" ]; then
+      val="$(jq -r '.value // "?"' "$REQ_DIR/pending/$ID.json" 2>/dev/null || echo "?")"
+      echo "pending: $val (waiting for outside approval)"
+      exit 2
+    fi
+    echo "not found: $ID" >&2
+    exit 3
+    ;;
+  allow)
+    [ -z "${DOMAIN:-}" ] && { echo "usage: srt-ask allow <domain> [--reason TEXT]" >&2; exit 2; }
+    DOMAIN="$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')"
+    valid_domain "$DOMAIN" || { echo "srt-ask: invalid domain: $DOMAIN (lowercase, optional :port, no bare *)" >&2; exit 2; }
+    REASON="$(sanitize_reason "${REASON_ARG:-}")"
+    require_req_dir
+    # Bounded inbox so a runaway insider cannot fill the disk unnoticed.
+    n="$(ls "$REQ_DIR/pending" 2>/dev/null | wc -l | tr -d ' ')"
+    [ "${n:-0}" -ge 32 ] && { echo "srt-ask: pending queue full ($n >= 32), wait for decisions" >&2; exit 1; }
+    ID="$(new_id)"
+    TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    TMPF="$(mktemp "$REQ_DIR/pending/.tmp.$ID.XXXXXXXX")"
+    jq -n --arg id "$ID" --arg ts "$TS" --arg v "$DOMAIN" --arg r "$REASON" \
+      '{v: 1, id: $id, ts: $ts, type: "network.allow", value: $v, reason: $r}' > "$TMPF"
+    # 4 KB cap keeps exfiltration-via-requests visible and small.
+    sz="$(wc -c <"$TMPF" | tr -d ' ')"
+    [ "$sz" -gt 4096 ] && { rm -f "$TMPF"; echo "srt-ask: request too large" >&2; exit 2; }
+    mv -f "$TMPF" "$REQ_DIR/pending/$ID.json"
+    echo "requested: $ID  $DOMAIN"
+    echo "poll: srt-ask status $ID"
+    ;;
+  *) echo "usage: srt-ask allow|list|status [--help]" >&2; exit 2 ;;
+esac

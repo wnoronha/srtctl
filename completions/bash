@@ -1,0 +1,77 @@
+# bash completion for srt-run and srt-net.
+# install: copy this file to ~/.local/share/bash-completion/completions/
+#   or source it from ~/.bashrc.
+
+_srt_sessions() {
+  local state="${SRT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/srt}"
+  local d
+  for d in "$state"/sessions/*/; do
+    [ -d "$d" ] || continue
+    basename "$d"
+  done
+}
+
+_srt_profiles() {
+  local config="${SRT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/srt}"
+  local f
+  for f in "$config"/profiles/*.json; do
+    [ -f "$f" ] || continue
+    basename "$f" .json
+  done
+}
+
+_srt_run() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=($(compgen -W "--list --kill --prune --help" -- "$cur"))
+    return 0
+  fi
+  local i
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    case "${COMP_WORDS[i]}" in
+      --kill) COMPREPLY=($(compgen -W "$(_srt_sessions)" -- "$cur")); return 0 ;;
+      --list | --prune | --help) return 0 ;;
+    esac
+  done
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=($(compgen -W "$(_srt_profiles) --list --kill --prune --help" -- "$cur"))
+  fi
+}
+
+_srt_net() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local i session=""
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    case "${COMP_WORDS[i]}" in
+      --session) session="set" ;;
+    esac
+  done
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=($(compgen -W "--session --help" -- "$cur"))
+    return 0
+  fi
+  local prev="${COMP_WORDS[COMP_CWORD-1]:-}"
+  if [ "$prev" = "--session" ]; then
+    COMPREPLY=($(compgen -W "$(_srt_sessions)" -- "$cur"))
+    return 0
+  fi
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=($(compgen -W "sessions status log allow deny unallow undeny requests approve reject help" -- "$cur"))
+    return 0
+  fi
+  case "${COMP_WORDS[1]}" in
+    status | log)
+      if [ -z "$session" ]; then
+        COMPREPLY=($(compgen -W "$(_srt_sessions)" -- "$cur"))
+      fi
+      ;;
+    approve | reject)
+      local reqs
+      reqs=$(srt-net requests 2>/dev/null | awk '$1=="PENDING"{print $2}')
+      COMPREPLY=($(compgen -W "$reqs" -- "$cur"))
+      ;;
+  esac
+}
+
+complete -F _srt_run srt-run
+complete -F _srt_net srt-net

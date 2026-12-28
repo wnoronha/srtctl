@@ -1,0 +1,26 @@
+{
+  "network": {
+    "allowedDomains": [
+      "pypi.org",
+      "*.pypi.org",
+      "files.pythonhosted.org",
+      "*.pythonhosted.org"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.cache/pip",
+      "~/.cache/uv",
+      "~/.local/share/uv",
+      "~/.virtualenvs",
+      "~/.pyenv"
+    ],
+    "allowWrite": [
+      "~/.cache/pip",
+      "~/.cache/uv",
+      "~/.local/share/uv",
+      "~/.virtualenvs",
+      "~/.pyenv"
+    ]
+  }
+}

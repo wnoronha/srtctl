@@ -1,0 +1,201 @@
+#!/bin/bash
+# srt-run — start (and manage the lifecycle of) srt sandboxes.
+# Self-contained: copy bin/srt-run + bin/srt-net + bin/srt-ask and go (needs jq, srt).
+#
+# usage:
+#   srt-run <profile>[,<profile>...] -- <command...>
+#   srt-run pi -- pi
+#   srt-run pi,go,node -- pi
+#   SRT_PROFILES="opencode,rust" srt-run -- opencode
+#   srt-run --list | --kill <id> | --prune | --help
+# env: SRT_CONFIG (default $XDG_CONFIG_HOME/srt or ~/.config/srt),
+#      SRT_STATE (default $XDG_STATE_HOME/srt or ~/.local/state/srt).
+# Debug logging is always on: srt runs with -d and stderr is recorded to
+# $SESSION_DIR/srt.log (includes the command's own stderr, which shares
+# the fd); view with `srt-net log [<id>]`.
+set -euo pipefail
+SRT_CONFIG="${SRT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/srt}"
+SRT_STATE="${SRT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/srt}"
+SRT_DEBUG="${SRT_DEBUG:-1}"
+
+command -v jq >/dev/null || { echo "srt-run: jq not found" >&2; exit 127; }
+command -v srt >/dev/null || { echo "srt-run: srt not found" >&2; exit 127; }
+
+show_help() {
+  cat <<'EOF'
+usage: srt-run <profile>[,<profile>...] -- <command...>
+       srt-run --list | --kill <id> | --prune | --help
+
+lifecycle:
+  (start, default)        start a sandbox for <command>
+  --list                  list live sandbox sessions
+  --kill <id>             stop a session (TERM its owner process)
+  --prune                 remove stale session dirs (owner process gone)
+  --help                  this list
+EOF
+}
+
+show_sessions() {
+  # Single owner of session listing is srt-net; delegate rather than
+  # duplicating the jq filter (both files ship together).
+  if command -v srt-net >/dev/null; then
+    exec srt-net sessions
+  fi
+  echo "srt-run: srt-net not found on PATH (run ./setup.sh install)" >&2
+  exit 127
+}
+
+# A session is stale when its owner pid is gone (e.g. srt-run was
+# killed -9 and its EXIT trap never ran).
+prune_sessions() {
+  local s id pid n=0
+  for s in "$SRT_STATE"/sessions/*; do
+    [ -d "$s" ] || continue
+    id="$(basename "$s")"
+    pid="$(jq -r '.pid // empty' "$s/meta.json" 2>/dev/null)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+    rm -rf "$s"
+    echo "pruned: $id"
+    n=$((n + 1))
+  done
+  echo "$n pruned" >&2
+}
+
+kill_session() {
+  local id="$1" pid meta
+  meta="$SRT_STATE/sessions/$id/meta.json"
+  if [ ! -f "$meta" ]; then echo "srt-run: session not found (stale?): $id" >&2; exit 1; fi
+  pid="$(jq -r '.pid // empty' "$meta")"
+  if [ -z "$pid" ]; then echo "srt-run: no pid in $meta" >&2; exit 1; fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "srt-run: $id already gone (pid $pid dead); run 'srt-run --prune'" >&2; exit 1
+  fi
+  kill "$pid" && echo "killed: $id (pid $pid)"
+}
+
+if [ $# -eq 0 ]; then show_help >&2; exit 2; fi
+
+case "${1:-}" in
+  --help|-h|help) show_help; exit 0 ;;
+  --list|sessions) show_sessions; exit 0 ;;
+  --prune|prune) prune_sessions; exit 0 ;;
+  --kill|kill)
+    if [ -z "${2:-}" ]; then echo "usage: srt-run --kill <id>" >&2; exit 2; fi
+    kill_session "$2"; exit 0 ;;
+esac
+
+TMP=$(mktemp /tmp/srt-merged.XXXXXXXX)
+trap 'rm -f "$TMP"' EXIT
+
+if [ "${1:-}" = "--" ]; then
+  PROFILES="${SRT_PROFILES:?set profiles as first arg or SRT_PROFILES env var}"
+  shift
+else
+  PROFILES="$1"; shift
+  if [ "${SRT_PROFILES:-}" != "" ]; then PROFILES="$PROFILES,$SRT_PROFILES"; fi
+  if [ "${1:-}" = "--" ]; then shift; fi
+fi
+
+# A lifecycle flag in profile position is a usage error, not a profile.
+case "$PROFILES" in
+  --*) echo "srt-run: unknown flag: $PROFILES (see srt-run --help)" >&2; exit 2 ;;
+esac
+
+FILES=("$SRT_CONFIG/base.json")
+P=()
+IFS=',' read -ra P <<< "$PROFILES" || true
+for raw in ${P[@]+"${P[@]}"}; do
+  p="$(printf '%s' "$raw" | tr -d '[:space:]')"
+  [ -z "$p" ] && continue
+  F="$SRT_CONFIG/profiles/$p.json"
+  if [ ! -f "$F" ]; then echo "srt-run: unknown profile: $p" >&2; exit 1; fi
+  FILES+=("$F")
+done
+
+jq -s '
+  def deep_merge(a; b):
+    a as $a | b as $b |
+    if $a == null then $b
+    elif $b == null then $a
+    elif ($a | type) == "object" and ($b | type) == "object" then
+      reduce (($a | keys_unsorted) + ($b | keys_unsorted) | unique)[] as $k
+        ({}; .[$k] = deep_merge($a[$k]; $b[$k]))
+    elif ($a | type) == "array" and ($b | type) == "array" then
+      ($a + $b) | unique
+    else $b
+    end;
+  reduce .[] as $item ({}; deep_merge(.; $item))
+' "${FILES[@]}" > "$TMP"
+
+SESSION_ID="srt-$$-$(date +%s)"
+SESSION_DIR="$SRT_STATE/sessions/$SESSION_ID"
+mkdir -p "$SESSION_DIR"
+# Isolated temp dir for this sandbox (/tmp is shared otherwise).
+# Claude Code honours CLAUDE_CODE_TMPDIR; point it at a unique per-session
+# dir so concurrent sandboxes never share temp files. Pre-set env wins.
+# NOTE (macOS srt): only /tmp/claude (+ /private/tmp/claude) is auto-writable;
+# a bare "/tmp" allowWrite does not cover subdirs (srt keeps the literal
+# "/tmp" spelling instead of canonicalising to /private/tmp). Keep the
+# session dir under /tmp/claude so srt's own write paths cover it.
+SANDBOX_TMPDIR="/tmp/claude/$SESSION_ID"
+mkdir -p "$SANDBOX_TMPDIR"
+if [ -z "${CLAUDE_CODE_TMPDIR:-}" ]; then
+  export CLAUDE_CODE_TMPDIR="$SANDBOX_TMPDIR"
+  CREATED_TMPDIR=1
+else
+  CREATED_TMPDIR=0
+fi
+# Inject the effective tmpdir (both spellings: /tmp/... and /private/tmp/...)
+# into the merged config so Seatbelt subpath matches whichever spelling the
+# child uses. Belt and braces next to the /tmp/claude parent above.
+if command -v realpath >/dev/null 2>&1; then
+  REAL_TMPDIR="$(realpath "$CLAUDE_CODE_TMPDIR" 2>/dev/null || printf '%s' "$CLAUDE_CODE_TMPDIR")"
+else
+  REAL_TMPDIR="$CLAUDE_CODE_TMPDIR"
+fi
+TMP2="$(mktemp /tmp/srt-merged.XXXXXXXX)"
+trap 'rm -f "$TMP" "$TMP2"' EXIT
+jq --arg t "$CLAUDE_CODE_TMPDIR" --arg r "$REAL_TMPDIR" \
+  '.filesystem.allowRead = ((.filesystem.allowRead // []) + [$t, $r] | unique)
+   | .filesystem.allowWrite = ((.filesystem.allowWrite // []) + [$t, $r] | unique)' \
+  "$TMP" > "$TMP2" && mv "$TMP2" "$TMP"
+cp "$TMP" "$SESSION_DIR/current.json"
+jq -n --arg profiles "$PROFILES" --argjson command "$(printf '%s\n' "$@" | jq -R . | jq -s .)" --arg pid "$$" --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg tmpdir "$CLAUDE_CODE_TMPDIR" --arg reqdir "$SANDBOX_TMPDIR/requests" '{profiles: $profiles, command: $command, pid: ($pid | tonumber), started: $started, tmpdir: $tmpdir, requestDir: $reqdir}' > "$SESSION_DIR/meta.json"
+mkfifo "$SESSION_DIR/ctl.fifo"
+# Permission-request inbox. Inside agents write to the shared dir;
+# decisions and audit stay outside in $SESSION_DIR. The shared dir is
+# already inside the per-session allowWrite cover from above.
+mkdir -p "$SANDBOX_TMPDIR/requests/pending" "$SANDBOX_TMPDIR/requests/decided" "$SESSION_DIR/requests"
+: > "$SESSION_DIR/requests/audit.log"
+export SRT_SESSION_ID="$SESSION_ID"
+export SRT_REQUEST_DIR="$SANDBOX_TMPDIR/requests"
+
+cleanup() {
+  rm -f "$TMP"
+  rm -rf "$SESSION_DIR"
+  if [ "${CREATED_TMPDIR:-0}" -eq 1 ] && [ -n "${SANDBOX_TMPDIR:-}" ]; then
+    rm -rf "$SANDBOX_TMPDIR"
+  fi
+}
+trap cleanup EXIT
+
+exec 3<> "$SESSION_DIR/ctl.fifo"
+: > "$SESSION_DIR/srt.log"
+echo "srt-run: session $SESSION_ID (srt-net --session $SESSION_ID allow|deny <domain>)" >&2
+echo "srt-run: requests from inside: srt-ask allow <domain> (outside: srt-net --session $SESSION_ID requests|approve|reject)" >&2
+if [ "$SRT_DEBUG" = "0" ]; then
+  set +e
+  srt --control-fd 3 -s "$TMP" -- "$@"
+  status=$?
+  set -e
+else
+  echo "srt-run: log $SESSION_DIR/srt.log (srt-net log $SESSION_ID)" >&2
+  set +e
+  srt -d --control-fd 3 -s "$TMP" -- "$@" 2>"$SESSION_DIR/srt.log"
+  status=$?
+  set -e
+fi
+exec 3<&-
+exit $status

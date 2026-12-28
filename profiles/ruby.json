@@ -1,0 +1,25 @@
+{
+  "network": {
+    "allowedDomains": [
+      "rubygems.org",
+      "*.rubygems.org",
+      "gems.ruby-lang.org",
+      "ruby-lang.org",
+      "bundler.rubygems.org"
+    ]
+  },
+  "filesystem": {
+    "allowRead": [
+      "~/.gem",
+      "~/.bundle",
+      "~/.rbenv",
+      "~/.rvm"
+    ],
+    "allowWrite": [
+      "~/.gem",
+      "~/.bundle",
+      "~/.rbenv",
+      "~/.rvm"
+    ]
+  }
+}
